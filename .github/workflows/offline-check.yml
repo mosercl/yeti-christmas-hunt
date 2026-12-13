@@ -1,0 +1,27 @@
+name: Offline hunt checks
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check seasonal cache is current
+        run: node tools/update-offline-cache.mjs --check
+      - name: Simulated cache and gameplay integration
+        run: node tests/test_offline_simulated.mjs
+      - name: Install browser test dependencies
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Browser offline gameplay and release updates
+        run: python tests/test_offline.py
