@@ -75,7 +75,7 @@ with TemporaryDirectory(prefix='christmas-offline-') as temp:
         expect(page.locator('#finalTitle')).to_have_text('Sleigh!');assert stored(page,'adult')['stars']==19
         ok('Adult: 6 riddles, aliases, hint/rescue, word puzzle, undo and reload; 19/21 stars offline')
         page.locator('#ending .echoButton').tap();expect(page.locator('#echo')).to_be_visible()
-        page.evaluate('''()=>{const pads=[...document.querySelectorAll('.pads button')];window.__seq=[];new MutationObserver(()=>{const i=pads.findIndex(p=>p.classList.contains('on'));if(i>=0&&window.__seq.at(-1)!==i)window.__seq.push(i)}).observe(document.querySelector('.pads'),{subtree:true,attributes:true,attributeFilter:['class']})}''')
+        page.evaluate('''()=>{const cue=document.querySelector('#echoCue');window.__seq=[];new MutationObserver(()=>{const m=cue.textContent.match(/^Watch · ([1-4])$/);if(m)window.__seq.push(Number(m[1])-1)}).observe(cue,{childList:true,characterData:true,subtree:true})}''')
         for n in range(1,6):
             page.evaluate('window.__seq=[]');page.locator('#echoGo').tap();expect(page.locator('#echoCue')).to_contain_text('Your turn!',timeout=10000)
             seq=page.evaluate('window.__seq');assert len(seq)==n+1,(n,seq)
