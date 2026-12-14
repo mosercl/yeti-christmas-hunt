@@ -82,12 +82,16 @@ function makeGame(html, scripts, storage, hash=''){
   Object.assign(context,{window:context,scrollTo(){},addEventListener:(event,fn)=>(listeners[event]??=[]).push(fn)});
   const inline=html.match(/<script>(const clues=[\s\S]*?)<\/script>/)[1];vm.runInContext(inline,context,{filename:'inline-clues'});
   for(const [name,src] of scripts)vm.runInContext(src,context,{filename:name});
-  const get=mode=>JSON.parse(storage.get('secret-name-winter-26-v3:'+mode));
+  const model=vm.runInContext('({hunts,passcode,finalRiddle,key})',context);
+  const rules=html.match(/start each clue with (\d+) stars?\. Each miss or hint costs (\d+), down to (\d+) stars?\. Showing choices leaves (\d+) stars?/i);
+  assert(rules,'Published scoring rules missing');const [base,penalty,floor,rescue]=rules.slice(1).map(Number);
+  Object.assign(model,{base,penalty,floor,rescue});
+  const get=mode=>JSON.parse(storage.get(model.key+mode));
   const click=id=>ids[id].click();
   const choose=answer=>{const item=ids.choices.children.find(b=>b.textContent===answer);assert(item,'Choice missing: '+answer);item.click();assert.equal(ids.next.hidden,false);click('next')};
   const type=answer=>{ids.answer.value=answer;ids.solve.onsubmit({preventDefault(){}});assert.equal(ids.next.hidden,false);click('next')};
   const letter=ch=>{const b=ids.tiles.children.find(b=>b.textContent===ch);assert(b);b.click()};
-  return{ids,click,choose,type,letter,get,location,echoEnd,pads,advance,observed};
+  return{ids,click,choose,type,letter,get,model,location,echoEnd,pads,advance,observed};
 }
 async function loadGame(worker,storage,hash=''){
   const html=await (await worker.fetch('/', 'navigate')).text();
@@ -101,24 +105,53 @@ try{
   await old.fire('install');await old.fire('activate');assert(old.flags.claimed);const originalCache=(await caches.keys())[0];await caches.open('unrelated');
   let readiness;await old.fire('message',{data:{type:'CHECK_OFFLINE'},ports:[{postMessage:v=>readiness=v}]});assert.equal(readiness.ready,true);
   ok(`Successful simulated online install: ${Object.keys(manifest).length} verified assets, ready signal, original QR domain`);
-  const storage=new Map();let game=await loadGame(old,storage);game.click('kids');game.click('hint');assert.match(game.ids.message.textContent,/Look way up/);game.choose('Blue');assert.equal(game.get('kids').index,1);
-  online=false;game=await loadGame(old,storage,'#kids');assert.equal(game.ids.count.textContent,'Clue 2 of 6');
+  const storage=new Map();let game=await loadGame(old,storage);
+  const model=game.model,{hunts,passcode,base,penalty,floor,rescue}=model;
+  const answer=q=>q.choices[q.right];
+  const contains=(actual,...words)=>assert(actual.toLowerCase().includes(words.join(' ').toLowerCase()),actual);
+  const [kids,bonus]=hunts.kids.rounds,[kidWord,bonusWord]=hunts.kids.letters;
+  const teens=hunts.teen.rounds[0],riddles=hunts.adult.rounds[0];
+  const stake=(score,max,reward)=>{contains(game.ids.score.textContent,score+' / '+max);contains(game.ids.score.textContent,reward+' '+(reward===1?'star':'stars')+' at stake')};
+  game.click('kids');game.click('hint');contains(game.ids.message.textContent,kids[0].hint);game.choose(answer(kids[0]));
+  const kidSaved=game.get('kids');
+  online=false;game=await loadGame(old,storage,'#kids');assert.deepEqual(game.get('kids'),kidSaved);
+  if(kids.length>1){assert.equal(kidSaved.index,1);assert(game.ids.count.textContent.endsWith('2 of '+kids.length))}
   for(const [path,expected] of Object.entries(manifest)){const r=await old.fetch(path+'?v=3');assert.equal(digest(Buffer.from(await r.arrayBuffer())),expected,path)}
   assert.equal(await old.fetch('unrelated-route','navigate'),undefined);
   assert.equal(await (await old.fetch('index.html?qr=test','navigate')).text(),await(await old.fetch('/','navigate')).text());
   ok('Connection loss and simulated reload restore progress; all cached asset bytes and query aliases match; unrelated routes untouched');
-  for(const answer of ['Duck','Dog','25','Ship','Fish'])game.choose(answer);assert.equal(game.ids.finalTitle.textContent,'Hi, I’m Jingle!');game.click('bonus');
-  for(const answer of ['Rocking horse','Pink','Star','Yellow','Reindeer'])game.choose(answer);assert.equal(game.ids.finalTitle.textContent,'Jingle Bells!');assert(game.get('kids').done);ok('Original game engine: 6 kids clues and 5 bonus clues complete offline');
-  game.click('back');game.click('teen');game.click('hint');assert.match(game.ids.score.textContent,/2 stars at stake/);game.ids.choices.children.find(b=>b.textContent==='Antlers & scarf').click();assert.match(game.ids.score.textContent,/1 star at stake/);
-  for(const answer of ['Shades & hands','A bird & a tree','Green & green','23','A top hat','Green & pink','Skull & bow','6'])game.choose(answer);assert.equal(game.get('teen').stars,22);assert.equal(game.ids.finalTitle.textContent,'Snowball!');ok('Original teen engine: all eight clues; hint + incorrect answer deductions; 22/24 stars offline');
-  game.click('back');game.click('adult');game.type('shades');game.click('hint');game.click('rescue');game.choose('Cookies');for(const a of ['Snowflake','Little Debbie','espanol','H'])game.type(a);
-  game.letter('S');game.letter('L');game.click('undo');assert.equal(game.get('adult').word,'S');game=await loadGame(old,storage,'#adult');assert.equal(game.get('adult').word,'S');for(const l of 'LEIGH')game.letter(l);assert.equal(game.ids.finalTitle.textContent,'Sleigh!');assert.equal(game.get('adult').stars,19);ok('Original adult engine: six riddles, aliases, rescue, final word, undo and reload; 19/21 stars offline');
+  for(const q of kids.slice(1))game.choose(answer(q));contains(game.ids.finalTitle.textContent,kidWord);game.click('bonus');
+  for(const q of bonus)game.choose(answer(q));contains(game.ids.finalTitle.textContent,kidWord,bonusWord);assert(game.get('kids').done);ok('All kids and bonus clues complete offline');
+  game.click('back');game.click('teen');const teenMax=base*teens.length;
+  stake(0,teenMax,base);game.click('hint');stake(0,teenMax,Math.max(floor,base-penalty));
+  game.ids.choices.children.find(b=>b.textContent===teens[0].choices.find((_,i)=>i!==teens[0].right)).click();
+  const first=Math.max(floor,base-2*penalty);stake(0,teenMax,first);
+  for(const q of teens)game.choose(answer(q));
+  const teenScore=first+base*(teens.length-1);assert.equal(game.get('teen').stars,teenScore);
+  contains(game.ids.finalTitle.textContent,hunts.teen.letters[0]);ok('All teen clues; hint + incorrect answer deductions; '+teenScore+'/'+teenMax+' stars offline');
+  game.click('back');game.click('adult');const aliasIndex=riddles.findIndex(q=>q.aliases.length);
+  const rescueIndex=riddles.findIndex((_,i)=>i!==aliasIndex);
+  let score=0;const adultMax=base*(riddles.length+1);
+  for(const [i,q] of riddles.entries()){
+    stake(score,adultMax,base);
+    if(i===rescueIndex){game.click('hint');stake(score,adultMax,Math.max(floor,base-penalty));game.click('rescue');stake(score,adultMax,rescue);game.choose(answer(q));score+=rescue}
+    else{game.type(i===aliasIndex?q.aliases[0]:q.answer);score+=base}
+    assert.equal(game.get('adult').stars,score);
+  }
+  let prefix='';
+  if(passcode.length>=3){game.letter(passcode[0]);game.letter(passcode[1]);game.click('undo');prefix=passcode[0]}
+  else if(passcode.length===2){game.letter(passcode[0]);game.click('undo')}
+  const adultSaved=game.get('adult');assert.equal(adultSaved.word,prefix);
+  game=await loadGame(old,storage,'#adult');assert.deepEqual(game.get('adult'),adultSaved);
+  for(const l of passcode.slice(prefix.length))game.letter(l);
+  contains(game.ids.finalTitle.textContent,passcode);assert.equal(game.get('adult').stars,score+base);
+  ok('All adult riddles, aliases, rescue, final word, undo and reload; '+(score+base)+'/'+adultMax+' stars offline');
   game.echoEnd.click();for(let round=1;round<=5;round++){game.observed.length=0;game.click('echoGo');game.advance();const pattern=game.observed.slice();assert.equal(pattern.length,round+1);for(const i of pattern)game.pads[i].click()};assert.equal(game.ids.echoLevel.textContent,'All five rounds complete');ok('Original Yeti Says engine: all five rounds complete offline in simulated DOM/timer environment');
   const saved=new Map(storage);online=true;
-  const html=(await read('index.html')).toString();await writeFile(join(site,'index.html'),html.replace('<title>The Yeti’s Secret Name','<title>Updated Christmas Hunt'));assert.notEqual(run('--check').status,0);await writeFile(join(site,'seasonal-test.svg'),'<svg xmlns="http://www.w3.org/2000/svg"/>');assert.equal(run().status,0);const newSource=(await read('sw.js')).toString();assert.notEqual(src,newSource);const newManifest=swManifest(newSource);assert(newManifest['seasonal-test.svg']);
-  const red=await read('red.svg');await writeFile(join(site,'red.svg'),Buffer.concat([red,Buffer.from('stale')]));const broken=makeWorker(newSource);await assert.rejects(broken.fire('install'),/Release mismatch/);assert.deepEqual(await caches.keys(),[originalCache,'unrelated']);online=false;assert.match(await(await old.fetch('/','navigate')).text(),/The Yeti’s Secret Name/);ok('Stale manifest check fails; corrupt candidate is rejected atomically; existing release remains available offline');
-  await writeFile(join(site,'red.svg'),red);online=true;assert.equal(run('--check').status,0);const updated=makeWorker(newSource);await updated.fire('install');assert.equal(updated.flags.skipped,false);assert.equal((await caches.keys()).length,3);
+  const html=(await read('index.html')).toString();const originalTitle=html.match(/<title>(.*?)<\/title>/s)[1];await writeFile(join(site,'index.html'),html.replace(/<title>.*?<\/title>/s,'<title>Offline design update</title>'));assert.notEqual(run('--check').status,0);await writeFile(join(site,'seasonal-test.svg'),'<svg xmlns="http://www.w3.org/2000/svg"/>');assert.equal(run().status,0);const newSource=(await read('sw.js')).toString();assert.notEqual(src,newSource);const newManifest=swManifest(newSource);assert(newManifest['seasonal-test.svg']);
+  const corruptPath=decodeURIComponent(Object.keys(manifest).find(p=>p.endsWith('.svg')));const red=await read(corruptPath);await writeFile(join(site,corruptPath),Buffer.concat([red,Buffer.from('stale')]));const broken=makeWorker(newSource);await assert.rejects(broken.fire('install'),/Release mismatch/);assert.deepEqual(await caches.keys(),[originalCache,'unrelated']);online=false;assert((await(await old.fetch('/','navigate')).text()).includes('<title>'+originalTitle+'</title>'));ok('Stale manifest check fails; corrupt candidate is rejected atomically; existing release remains available offline');
+  await writeFile(join(site,corruptPath),red);online=true;assert.equal(run('--check').status,0);const updated=makeWorker(newSource);await updated.fire('install');assert.equal(updated.flags.skipped,false);assert.equal((await caches.keys()).length,3);
   clients.push({id:'two',url:origin,postMessage(){}});await updated.fire('message',{data:{type:'ACTIVATE_UPDATE'},source:clients[0]});assert.equal(updated.flags.skipped,false);assert.equal(clients[0].message.type,'UPDATE_BLOCKED');clients.pop();await updated.fire('message',{data:{type:'ACTIVATE_UPDATE'},source:clients[0]});assert(updated.flags.skipped);await updated.fire('activate');assert.equal((await caches.keys()).length,2);assert((await caches.keys()).includes('unrelated'));assert(!(await caches.keys()).includes(originalCache));
-  online=false;assert.match(await(await updated.fetch('/','navigate')).text(),/Updated Christmas Hunt/);for(const [path,expected] of Object.entries(newManifest))assert.equal(digest(Buffer.from(await(await updated.fetch(path)).arrayBuffer())),expected);assert.deepEqual(storage,saved);game=await loadGame(updated,storage,'#adult');assert.equal(game.ids.finalTitle.textContent,'Sleigh!');ok('New release waits, protects other tabs, activates on explicit request, clears only old hunt cache; new asset and prior progress available offline');
+  online=false;assert((await(await updated.fetch('/','navigate')).text()).includes('<title>Offline design update</title>'));for(const [path,expected] of Object.entries(newManifest))assert.equal(digest(Buffer.from(await(await updated.fetch(path)).arrayBuffer())),expected);assert.deepEqual(storage,saved);game=await loadGame(updated,storage,'#adult');contains(game.ids.finalTitle.textContent,passcode);ok('New release waits, protects other tabs, activates on explicit request, clears only old hunt cache; new asset and prior progress available offline');
   console.log(`\n${count} simulated integration test groups passed.`);
 }finally{await rm(temp,{recursive:true,force:true})}
