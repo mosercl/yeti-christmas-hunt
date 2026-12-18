@@ -1,0 +1,14 @@
+name = "moser-hunt-analytics-staging"
+main = "worker.mjs"
+compatibility_date = "2026-12-18"
+workers_dev = true
+[observability]
+enabled = false
+[vars]
+# The only allowed browser origin for a local staging game.
+# Replace with the exact HTTPS staging origin if testing from a separate hosted site.
+GAME_ORIGIN = "http://localhost:8000"
+[[d1_databases]]
+binding = "DB"
+database_name = "moser-hunt-analytics-staging"
+database_id = "58222efd-5a7d-4df6-8eea-6fbb7663c903"

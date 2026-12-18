@@ -13,11 +13,13 @@ import re
 import shutil
 import subprocess
 from urllib.parse import unquote
+from urllib.request import urlopen, Request
 from playwright.sync_api import Error, sync_playwright, expect
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
 p.add_argument('--chromium', default=os.environ.get('CHROMIUM_PATH'))
+p.add_argument('--analytics', action='store_true', help='Also exercise enabled analytics against a disposable real HTTP Worker and SQLite collector')
 a = p.parse_args()
 passed = []
 
@@ -359,8 +361,26 @@ with TemporaryDirectory(prefix='christmas-offline-') as temp:
     server = ThreadingHTTPServer(('127.0.0.1',0),functools.partial(Handler,directory=str(root)))
     server.online = True
     Thread(target=server.serve_forever,daemon=True).start()
+    collector = None
     url = f'http://127.0.0.1:{server.server_port}/'
     try:
+      if a.analytics:
+        collector = subprocess.Popen(['node', str(root/'tests/browser_analytics_collector.mjs'), url.rstrip('/')],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        port = collector.stdout.readline().strip()
+        assert port.isdigit(), collector.stderr.read()
+        collector_url = f'http://127.0.0.1:{port}'
+        def set_analytics(season, edition):
+            (root/'analytics-config.js').write_text('window.HUNT_ANALYTICS_CONFIG=Object.freeze('+json.dumps(
+                {'endpoint':collector_url+'/events','season':season,'edition':edition})+');\n')
+            generate(root)
+        def report():
+            with urlopen(collector_url+'/__test/rows', timeout=5) as r:
+                return json.load(r)
+        def pending(page):
+            return page.evaluate("Object.keys(localStorage).filter(k=>k.startsWith('moser-analytics-v1:event:')).length")
+        set_analytics('2026','browser-original')
+        old_manifest=manifest(root)
       with sync_playwright() as pw:
         launch = {'headless':True,'args':['--no-sandbox']}
         if a.chromium:
@@ -383,6 +403,11 @@ with TemporaryDirectory(prefix='christmas-offline-') as temp:
         assert len(old_cache) == 1
         page.evaluate('caches.open("unrelated-test-cache")')
         ok('Initial online visit installs worker and shows offline-ready indicator')
+        if a.analytics:
+            assert page.locator('#analyticsPrivacy').is_visible()
+            assert not page.locator('#analyticsOptOut').is_checked()
+            assert page.evaluate("localStorage.getItem('moser-analytics-v1:consent')") is None
+            ok('Real browser: anonymous reporting defaults on without an opt-in')
         scores = play_hunts(page,ctx,server,model,old_manifest,'Checked-in season')
 
         page.locator('#ending .echoButton').tap()
@@ -401,6 +426,37 @@ with TemporaryDirectory(prefix='christmas-offline-') as temp:
         expect(page.locator('#echoLevel')).to_have_text('All five rounds complete')
         page.locator('#echo form button').first.tap()
         ok('Yeti Says: all five musical memory rounds completed offline')
+        if a.analytics:
+            # The first start may have already synced before the disconnect.
+            before=report()
+            assert before['events']+pending(page)==10, (before,pending(page))
+            assert pending(page)>=9
+            page.reload(wait_until='domcontentloaded')
+            ready(page)
+            assert before['events']+pending(page)==10
+            ok('Real browser: every game start/finish survives offline reload in queue')
+            # Drop a single successful write acknowledgement; replay same event.
+            with urlopen(Request(collector_url+'/__test/drop-next',method='POST'),timeout=5): pass
+            server.online=True
+            ctx.set_offline(False)
+            page.wait_for_function("navigator.onLine === true")
+            page.wait_for_timeout(800)
+            # Retry via real online event, or next reload, if the lost ack interrupted flush.
+            if pending(page):
+                page.reload(wait_until='domcontentloaded')
+                ready(page)
+            page.wait_for_function("Object.keys(localStorage).filter(k=>k.startsWith('moser-analytics-v1:event:')).length===0",timeout=30000)
+            data=report()
+            assert data['events']==10, data
+            assert data['requests']>=11, data
+            assert len(data['rows'])==5 and all(r['starts']==r['finishes']==1 for r in data['rows']), data
+            expected_scores={m:round(scores[m]/(model['base']*(len(model['hunts'][m]['rounds'][0])+int(m=='adult')))*100) for m in ('teen','adult')}
+            assert all(r['avg_score']==expected_scores[r['game']] for r in data['rows'] if r['game'] in expected_scores),data
+            ok('Real browser: reconnect and lost acknowledgment retry produce exactly 10 SQLite records, correct scores')
+            server.online=False
+            ctx.set_offline(True)
+            # Reload returned to the adult completion state, same as closing Yeti Says.
+            title(page,model['passcode'])
         page.locator('#audio').tap()
         expect(page.locator('#audio')).to_have_attribute('aria-pressed','true')
         assert page.evaluate('!!ctx && ["running","suspended"].includes(ctx.state)')
@@ -490,7 +546,8 @@ with TemporaryDirectory(prefix='christmas-offline-') as temp:
         # A content/scoring update gets a fresh progress namespace (OFFLINE.md).
         changed_season(root,model)
         assert generate(root,'--check',check=False).returncode != 0
-        generate(root)
+        if a.analytics: set_analytics('2027','browser-frost')
+        else: generate(root)
         changed_manifest = manifest(root)
         assert changed_manifest != new_manifest and 'seasonal-answer.svg' in changed_manifest
         for path in ('index.html','hunts.js','game.js'):
@@ -529,11 +586,45 @@ with TemporaryDirectory(prefix='christmas-offline-') as temp:
         ready(page)
         title(page,fixture['passcode'])
         preserved(page,new_saved)
+        if a.analytics:
+            before=report()
+            assert before['events']+pending(page)==18 and pending(page)>=6,(before,pending(page))
+            server.online=True
+            ctx.set_offline(False)
+            page.wait_for_function("Object.keys(localStorage).filter(k=>k.startsWith('moser-analytics-v1:event:')).length===0",timeout=30000)
+            data=report()
+            assert data['events']==18, data
+            assert sum(r['starts'] for r in data['rows'] if r['season']=='2027')==4, data
+            assert sum(r['starts'] for r in data['rows'] if r['season']=='2026')==5, data
+            assert all(r['edition']==('browser-frost' if r['season']=='2027' else 'browser-original') for r in data['rows']),data
+            assert {r['game']:r['avg_score'] for r in data['rows'] if r['season']=='2027' and r['game'] in ('teen','adult')}=={'teen':85,'adult':90},data
+            ok('Real browser: changed season uploads separately with revised scoring and no double counts')
+            ctx.set_offline(True)
+            server.online=False
+            page.locator('#back').tap()
+            page.locator('#analyticsPrivacy summary').tap()
+            page.locator('#analyticsOptOut').check()
+            assert page.evaluate("localStorage.getItem('moser-analytics-v1:consent')")=='no'
+            assert page.evaluate("HuntAnalytics.start('kids')") is None
+            assert pending(page)==0
+            page.reload(wait_until='domcontentloaded')
+            ready(page)
+            assert page.locator('#analyticsOptOut').is_checked()
+            if not page.locator('#analyticsOptOut').is_visible(): page.locator('#analyticsPrivacy summary').tap()
+            page.locator('#analyticsOptOut').uncheck()
+            assert page.evaluate("HuntAnalytics.start('kids')") is not None
+            assert pending(page)==1
+            page.locator('#analyticsOptOut').check()
+            assert pending(page)==0
+            ok('Real browser: opt-out persists on reload, re-enable counts only future games, opt-out discards queued data')
         assert not errors,errors
         ok('Changed season retains new and prior progress offline; zero uncaught page JavaScript errors')
         ctx.close()
         browser.close()
     finally:
+        if collector:
+            collector.terminate()
+            collector.wait(timeout=10)
         server.shutdown()
         server.server_close()
 print(f'\n{len(passed)} test groups passed.',flush=True)

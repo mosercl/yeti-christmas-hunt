@@ -1,0 +1,13 @@
+name = "moser-hunt-analytics"
+main = "worker.mjs"
+compatibility_date = "2026-12-18"
+workers_dev = true
+[observability]
+enabled = false
+[vars]
+# Production collector accepts the existing Christmas game origin.
+GAME_ORIGIN = "https://christmas.cruisinwithclint.com"
+[[d1_databases]]
+binding = "DB"
+database_name = "moser-hunt-analytics"
+database_id = "2a936f4f-5ed4-426b-b053-59ff3d71a7c7"

@@ -246,7 +246,7 @@ function winClue(){
   focusOn('next');
 }
 function finish(){
-  state.done=true;markFinished();render();focusOn('finalTitle');celebrate();
+  state.done=true;window.HuntAnalytics?.finish(state.analyticsRun,mode==='kids'?null:state.stars,mode==='kids'?null:maximum());markFinished();render();focusOn('finalTitle');celebrate();
   if(sounds)song();
 }
 function result(){
@@ -358,6 +358,11 @@ function begin(id,focus=true){
   stopReading();silence();
   mode=Object.hasOwn(hunts,id)?id:'';
   state=progress[mode]||null;
+  // Only fresh attempts, never historical completions or partially played hunts.
+  if(state&&!state.analyticsRun&&!state.done&&!state.index&&!state.solved&&!state.lock&&!state.hint&&!state.cost){
+    const run=window.HuntAnalytics?.start(mode==='kids'&&state.level?'kids-bonus':mode);
+    if(run)state.analyticsRun=run;
+  }
   render();
   if(focus)focusOn(!mode?'pick':state.done?'finalTitle':'clue');
   window.scrollTo(0,0);

@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';
+import vm from 'node:vm';
+import worker,{REPORT_SQL} from '../tools/analytics-backend/worker.mjs';
+const db=new DatabaseSync(':memory:');
+db.exec(readFileSync(new URL('../tools/analytics-backend/schema.sql',import.meta.url),'utf8'));
+const password='test-only-not-a-production-password';
+const env={ADMIN_PASSWORD:password,DB:{prepare(sql){const st=db.prepare(sql);return {bind(...args){return {async run(){return st.run(...args)}}},async all(){return {results:st.all()}}}}}};
+const origin='https://christmas.cruisinwithclint.com';
+const endpoint='https://test.example/events';
+const submit=(payload,from=origin)=>worker.fetch(new Request(endpoint,{method:'POST',headers:{Origin:from,'Content-Type':'application/json'},body:JSON.stringify(payload)}),env);
+const report=auth=>worker.fetch(new Request('https://test.example/dashboard',{headers:auth?{Authorization:'Basic '+btoa('admin:'+auth)}:{}}),env);
+const storage={};Object.defineProperties(storage,{getItem:{value:k=>storage[k]??null},setItem:{value:(k,v)=>storage[k]=String(v)},removeItem:{value:k=>delete storage[k]}});
+const queued=()=>Object.keys(storage).filter(k=>k.includes(':event:'));
+const src=readFileSync(new URL('../analytics.js',import.meta.url),'utf8');
+let fail=false,lostAck=false,requests=0;
+function browser({season='2026',edition='original',online=true,gpc=false,dnt=false,configured=true}={}){
+  const events={},consent={},panel={};const nav={onLine:online,globalPrivacyControl:gpc,doNotTrack:dnt?'1':'0'};
+  const context={URL,Intl,Date,crypto,AbortController,localStorage:storage,navigator:nav,
+    HUNT_ANALYTICS_CONFIG:{endpoint:configured?endpoint:'',season,edition},document:{hidden:false,getElementById:id=>id==='analyticsOptOut'?consent:panel,addEventListener(){}},
+    setTimeout,clearTimeout,setInterval(){},addEventListener:(k,fn)=>events[k]=fn,
+    async fetch(url,opts){requests++;assert.equal(opts.credentials,'omit');assert.equal(opts.referrerPolicy,'no-referrer');if(fail)throw Error('network');const r=await submit(JSON.parse(opts.body));if(lostAck){lostAck=false;throw Error('response lost after DB write')}return r;}};
+  consent.addEventListener=(k,f)=>consent.change=f;context.window=context;
+  vm.runInNewContext(src,context);
+  return {api:context.HuntAnalytics,nav,panel,consent,events};
+}
+let passes=0;const ok=t=>{console.log('PASS: '+t);passes++};
+let b=browser({online:false,configured:false});
+assert.equal(b.api.start('kids'),null);assert.equal(queued().length,0);assert.equal(requests,0);assert(b.panel.hidden);ok('Unconfigured release is fail-closed; no network or data');
+b=browser({online:false});
+assert.equal(b.consent.checked,false);assert.equal(b.panel.hidden,false);assert.equal(storage.getItem('moser-analytics-v1:consent'),null);ok('Configured release enables counting by default with no user interaction or stored identity');
+const runs=['kids','kids-bonus','teen','adult','yeti-says'].map(g=>b.api.start(g));
+runs.forEach(r=>b.api.finish(r,...(['teen','adult'].includes(r.game)?[15,20]:[])));
+b.api.finish(runs[0]);assert.equal(queued().length,10);assert.equal(requests,0);
+ok('All five game categories queue starts/finishes offline, with local duplicate suppression');
+b=browser({online:false});assert.equal(queued().length,10);assert.equal(b.consent.checked,false);
+ok('Queued events persist across reload without an opt-in');
+b.nav.onLine=true;fail=true;await b.events.online();assert.equal(queued().length,10);
+fail=false;lostAck=true;await b.events.online();assert.equal(queued().length,10);assert.equal(db.prepare('SELECT COUNT(*) AS n FROM events').get().n,1);
+await b.events.online();assert.equal(queued().length,0);assert.equal(db.prepare('SELECT COUNT(*) AS n FROM events').get().n,10);
+ok('Failure and lost acknowledgment retry safely; real SQLite unique key prevents double counts');
+const rows=db.prepare(REPORT_SQL).all();assert.equal(rows.length,5);assert(rows.every(r=>r.starts===1&&r.finishes===1));assert.equal(rows.find(r=>r.game==='adult').avg_score,75);
+ok('Actual report SQL calculates each game and score correctly');
+assert.equal((await report()).status,401);assert.equal((await report('wrong')).status,401);let r=await report(password);assert.equal(r.status,200);assert.equal(r.headers.get('Cache-Control'),'no-store');assert((await r.text()).includes('Kids bonus'));
+ok('Dashboard refuses anonymous and incorrect passwords and serves authorized report without caching');
+let event={id:crypto.randomUUID(),kind:'start',game:'kids',season:'2027',edition:'new-layout',day:runs[0].started?new Date().toISOString().slice(0,10):''};
+assert.equal((await submit({...event,email:'a@example.test'})).status,400);
+assert.equal((await submit(event,'https://evil.example')).status,403);assert.equal((await submit({...event,day:'2026-02-30'})).status,400);assert.equal((await submit({...event,game:'unknown'})).status,400);
+assert.equal((await worker.fetch(new Request(endpoint,{method:'OPTIONS',headers:{Origin:origin}}),env)).status,204);
+ok('Strict event allowlist rejects personal fields, invalid game/day and cross-origin posts; CORS preflight works');
+b=browser({season:'2027',edition:'new-layout',online:false});
+const newRun=b.api.start('teen');b.api.finish(newRun,5,10);assert.equal(queued().length,2);b.nav.onLine=true;await b.events.online();
+const seasons=db.prepare(REPORT_SQL).all();assert(seasons.some(x=>x.season==='2027'&&x.edition==='new-layout'&&x.avg_score===50));assert(seasons.some(x=>x.season==='2026'));
+ok('Season and edition changes remain separate; changed scoring normalizes to percentage');
+b.nav.onLine=false;b.api.start('kids');assert.equal(queued().length,1);b.consent.checked=true;b.consent.change();assert.equal(queued().length,0);assert.equal(b.api.start('kids'),null);
+ok('Turning off reporting deletes unsent events and suppresses new ones');
+b=browser({online:false});assert(b.consent.checked);assert.equal(b.api.start('kids'),null);
+ok('Explicit opt-out survives reload and is respected by default-enabled release');
+b.consent.checked=false;b.consent.change();assert(b.api.start('kids'));assert.equal(queued().length,1);
+ok('Re-enabling counts future games without restoring discarded events');
+b=browser({gpc:true});assert(b.consent.disabled);assert(b.consent.checked);assert(!b.panel.hidden);assert.equal(b.api.start('kids'),null);assert.equal(queued().length,0);
+ok('Global Privacy Control overrides default and clears pending events');
+b=browser({dnt:true});assert(b.consent.disabled);assert.equal(b.api.start('kids'),null);
+ok('Do Not Track overrides default-enabled counting');
+console.log('\n'+passes+' analytics integration test groups passed.');

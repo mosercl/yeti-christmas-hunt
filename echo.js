@@ -2,7 +2,7 @@
 (()=>{
   const box=el('echo'), pads=[...box.querySelectorAll('.pads button')];
   const cue=el('echoCue'), level=el('echoLevel'), go=el('echoGo');
-  let pattern=[], timers=[], at=0, active=false, round=1;
+  let pattern=[], timers=[], at=0, active=false, round=1, analyticsRun=null;
   function later(fn,ms){timers.push(setTimeout(fn,ms))}
   function clear(){
     timers.forEach(clearTimeout);timers=[];
@@ -39,7 +39,7 @@
     if(n===pattern[pattern.length-1])n=(n+1+Math.floor(Math.random()*3))%4;
     pattern.push(n);
   }
-  function start(){round=1;pattern=[];addNote();addNote();watch()}
+  function start(){analyticsRun=window.HuntAnalytics?.start('yeti-says');round=1;pattern=[];addNote();addNote();watch()}
   pads.forEach((b,i)=>b.onclick=()=>{
     if(!active)return;
     blink(i,230);
@@ -50,6 +50,7 @@
     at++;
     if(at<pattern.length){cue.textContent=at+' of '+pattern.length+' · Keep going!';return}
     if(round===5){
+      window.HuntAnalytics?.finish(analyticsRun);analyticsRun=null;
       level.textContent='All five rounds complete';
       prompt('You matched all six lights! The yeti takes a bow.','Play again',start);
       [0,1,2,3].forEach((n,i)=>later(()=>blink(n,460),300+i*160));

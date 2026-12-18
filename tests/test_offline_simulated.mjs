@@ -15,6 +15,11 @@ const site = join(temp,'site');
 const origin = 'https://christmas.cruisinwithclint.com/';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 let count=0;
+const analyticsCalls=[];
+const analyticsSpy={
+  start(game){const run={id:analyticsCalls.length+1,game};analyticsCalls.push(['start',run]);return run},
+  finish(run,score,max){assert(run);analyticsCalls.push(['finish',run,score,max]);}
+};
 const ok = text => { ++count; console.log('PASS: '+text); };
 const run = (...args) => spawnSync(process.execPath,[join(site,'tools/update-offline-cache.mjs'),...args],{encoding:'utf8'});
 const read = path => readFile(join(site,path));
@@ -79,7 +84,7 @@ function makeGame(html, scripts, storage, hash=''){
   const location={pathname:'/',search:'',hash};const history={pushState(a,b,path){location.hash=path.includes('#')?'#'+path.split('#')[1]:''}};
   const localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)};
   const context=vm.createContext({document,location,history,localStorage,innerHeight:844,matchMedia:()=>({matches:true}),setTimeout:setTimer,clearTimeout:clearTimer,console});
-  Object.assign(context,{window:context,scrollTo(){},addEventListener:(event,fn)=>(listeners[event]??=[]).push(fn)});
+  Object.assign(context,{HuntAnalytics:analyticsSpy,window:context,scrollTo(){},addEventListener:(event,fn)=>(listeners[event]??=[]).push(fn)});
   const inline=html.match(/<script>(const clues=[\s\S]*?)<\/script>/)[1];vm.runInContext(inline,context,{filename:'inline-clues'});
   for(const [name,src] of scripts)vm.runInContext(src,context,{filename:name});
   const model=vm.runInContext('({hunts,passcode,finalRiddle,key})',context);
@@ -147,6 +152,10 @@ try{
   contains(game.ids.finalTitle.textContent,passcode);assert.equal(game.get('adult').stars,score+base);
   ok('All adult riddles, aliases, rescue, final word, undo and reload; '+(score+base)+'/'+adultMax+' stars offline');
   game.echoEnd.click();for(let round=1;round<=5;round++){game.observed.length=0;game.click('echoGo');game.advance();const pattern=game.observed.slice();assert.equal(pattern.length,round+1);for(const i of pattern)game.pads[i].click()};assert.equal(game.ids.echoLevel.textContent,'All five rounds complete');ok('Original Yeti Says engine: all five rounds complete offline in simulated DOM/timer environment');
+  assert.deepEqual(analyticsCalls.map(([kind,run])=>kind+':'+run.game),['start:kids','finish:kids','start:kids-bonus','finish:kids-bonus','start:teen','finish:teen','start:adult','finish:adult','start:yeti-says','finish:yeti-says']);
+  assert.equal(analyticsCalls[5][2],teenScore);assert.equal(analyticsCalls[5][3],teenMax);
+  assert.equal(analyticsCalls[7][2],score+base);assert.equal(analyticsCalls[7][3],adultMax);
+  ok('Analytics hooks count each fresh hunt, bonus and Yeti Says once across simulated offline reloads; scores use authored maxima');
   const saved=new Map(storage);online=true;
   const html=(await read('index.html')).toString();const originalTitle=html.match(/<title>(.*?)<\/title>/s)[1];await writeFile(join(site,'index.html'),html.replace(/<title>.*?<\/title>/s,'<title>Offline design update</title>'));assert.notEqual(run('--check').status,0);await writeFile(join(site,'seasonal-test.svg'),'<svg xmlns="http://www.w3.org/2000/svg"/>');assert.equal(run().status,0);const newSource=(await read('sw.js')).toString();assert.notEqual(src,newSource);const newManifest=swManifest(newSource);assert(newManifest['seasonal-test.svg']);
   const corruptPath=decodeURIComponent(Object.keys(manifest).find(p=>p.endsWith('.svg')));const red=await read(corruptPath);await writeFile(join(site,corruptPath),Buffer.concat([red,Buffer.from('stale')]));const broken=makeWorker(newSource);await assert.rejects(broken.fire('install'),/Release mismatch/);assert.deepEqual(await caches.keys(),[originalCache,'unrelated']);online=false;assert((await(await old.fetch('/','navigate')).text()).includes('<title>'+originalTitle+'</title>'));ok('Stale manifest check fails; corrupt candidate is rejected atomically; existing release remains available offline');
