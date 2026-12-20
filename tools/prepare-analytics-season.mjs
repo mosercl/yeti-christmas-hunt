@@ -1,13 +1,34 @@
 // Preserve analytics when importing a compatible Christmas Hunt Studio export.
-// Usage: node tools/prepare-analytics-season.mjs <export-dir> <year> <edition> [https://collector/events]
+// Usage: node tools/prepare-analytics-season.mjs <export-dir> <year> <edition> [https://collector/events | --disable-analytics]
+// Omission inherits the trusted source config, never the incoming export.
 import {readFile,writeFile,copyFile} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 const source=fileURLToPath(new URL('../',import.meta.url));
-const [targetArg,season,edition,endpoint='']=process.argv.slice(2);
+const [targetArg,season,edition,option,...extra]=process.argv.slice(2);
 if(!targetArg||!/^\d{4}$/.test(season||'')||!/^[a-z0-9-]{1,40}$/.test(edition||''))throw Error('Supply export directory, four-digit season and lowercase edition slug');
-if(endpoint){const u=new URL(endpoint);if(u.protocol!=='https:'||u.pathname!=='/events'||u.search||u.hash||u.username||u.password)throw Error('Use the approved HTTPS /events endpoint');}
+if(extra.length)throw Error('Specify only one collector URL or --disable-analytics');
+async function sourceEndpoint(){
+  // Read the generated JSON as data. Never execute configuration code.
+  const config=await readFile(join(source,'analytics-config.js'),'utf8');
+  const match=config.match(/^\s*(?:\/\/[^\n]*\n\s*)?window\.HUNT_ANALYTICS_CONFIG\s*=\s*Object\.freeze\(\s*(\{[\s\S]*\})\s*\);\s*$/);
+  if(!match)throw Error('Unexpected config format');
+  return JSON.parse(match[1]).endpoint;
+}
+const disabled=option==='--disable-analytics';
+let endpoint='';
+if(!disabled){
+  try{
+    endpoint=option===undefined ? await sourceEndpoint() : option;
+    if(typeof endpoint!=='string' || !/^https:\/\/[^/?#@\\\s]+\/events$/.test(endpoint))
+      throw Error('Invalid collector');
+    const url=new URL(endpoint);
+    if(url.pathname!=='/events')throw Error('Invalid path');
+  }catch{
+    throw Error('Cannot configure analytics. Supply an approved HTTPS /events URL or --disable-analytics.');
+  }
+}
 const target=resolve(targetArg);
 const files=['index.html','game.js','echo.js'];
 const [html,game,echo]=await Promise.all(files.map(f=>readFile(join(target,f),'utf8')));
