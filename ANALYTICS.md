@@ -56,3 +56,73 @@ The optional real-browser analytics run uses the same Worker handler over a sepa
 The Worker tests use its real request handler and an in-memory SQLite adapter, not a live D1 account. The HTTP suite also starts a real loopback HTTP server and validates concurrent duplicate delivery, staging isolation, status handling and authenticated report responses. The simulated game regression runs the real game scripts and service worker against a DOM/network simulator; it does not replace physical browser or hosted backend verification.
 
 For a review patch, start with the exact fetched repository version and run `git apply --check Yeti-Analytics-Proposed.patch` before applying. Never apply over conflicting seasonal updates; reconcile and retest.
+
+## Private CSV export (December 26 review proposal)
+
+After approval and deployment, use the private dashboard's **Export anonymous
+results** section. Select a season and/or game; blank selects all. The form
+uses same-origin GET `/dashboard.csv?season=2026&game=teen`. Both the dashboard
+and CSV require the same existing HTTP Basic owner credentials; never put
+credentials into a URL. Export supports only GET, rejects unknown or repeated
+parameters, accepts four ASCII digits for season and the five existing game
+slugs, and binds filters to SQLite. No public CORS access is added. Responses
+are non-cached; CSV is an attachment, UTF-8 with BOM and CRLF, and noindex.
+The UTC generation timestamp appears in the filename and
+`X-Report-Generated-At` header. It is the export time, not an event receipt
+time or a historical as-of filter. A valid filter with no matching rows
+returns only the header.
+
+The stable CSV columns are:
+
+| Column | Meaning |
+| --- | --- |
+| season, edition, game, start_date | Original attempt cohort; date is Utah calendar start date (ISO YYYY-MM-DD), not upload or finish date. |
+| starts, finishes | Matched anonymous starts and completions; orphan or mismatched finishes do not count until a matching start exists. |
+| elapsed_count, elapsed_seconds_sum | Number of matched finishes with duration and total rounded elapsed seconds. |
+| score_count, score_sum | Number of matched finishes with normalized star percentage and total percentage points (0–100 per scored finish). Only teens/adults have scores. |
+| avg_seconds, avg_score | Arithmetic averages among records with a value; empty when undefined, numeric 0 when genuinely zero. |
+
+Aggregate rates = sum(finishes) / sum(starts), weighted elapsed minutes =
+sum(elapsed_seconds_sum) / sum(elapsed_count) / 60, weighted score =
+sum(score_sum) / sum(score_count) (0–100 points). Do not average daily means.
+Kids bonus is a separate game; exclude it from primary game totals. No row
+contains IDs, event-level rows, individual answers, personal details or
+credentials. CSV text is quoted with quotes doubled; text that could be
+interpreted as an Excel formula is apostrophe-prefixed (including a valid
+edition beginning with a hyphen). Import season as a whole number, edition
+and game as text, start_date as a date, and all remaining columns as numbers;
+retain the exported edition spelling consistently in filters.
+
+**Coverage and late submissions:** 2026 was measured for only part of the
+season. Record the actual activation/configuration and operating dates from
+your release/display records, not the first date with an event. Older or
+opted-out games were never reconstructed; absent rows are not evidence that
+nobody played. Compare matching dates within confirmed measurement windows,
+consider edition/scoring changes, and label every result as measured attempts.
+The client retries queued records for up to 30 days and the server rejects
+event dates more than 32 days old. A finish can have a later day than its
+start and may arrive before the start. A still-resumable old attempt can
+complete later; no guaranteed settlement date exists. Re-export all seasons
+and games after the season and again 32+ days after the last active play date,
+then as needed. Preserve dated exports privately if desired, but replace the
+previous dataset when refreshing a workbook: never append overlapping
+snapshots or infer receipt dates. This unchanged schema has no receipt
+timestamp or per-clue data. Do not backfill, retime, reset or delete history
+to make comparison easier.
+
+**Local review:** run `node tests/test_analytics_csv.mjs` (Node 24+), plus
+`node tests/test_analytics.mjs` and `node tests/test_analytics_http.mjs`.
+For an optional actual Chromium form/download test, install Playwright and
+provide an existing working browser executable, then run
+`CSV_BROWSER=1 CHROMIUM=/path/to/chromium node tests/test_analytics_csv.mjs`.
+Optional `PREVIEW_DIR=/path/to/output` writes a synthetic CSV and HTML
+preview; never use production records/credentials in tests. Only the Worker
+needs deployment for export; no schema migration, D1 data write, public game
+change, cache regeneration, QR/domain change, or frontend redeploy is needed.
+Review the patch against the current repository before applying. Obtain
+explicit owner approval before any repository write or deployment. Test
+the approved Worker against isolated staging D1 first, then deploy to the
+existing production Worker without touching its existing binding or data.
+Verify HTTPS credentials, filters, download and response headers with the
+owner; do not seed production. Roll back this feature by restoring the
+previous Worker code only (do not roll back/delete D1 or disable collection).
